@@ -1,4 +1,5 @@
 import json, os, sqlite3
+from .log import log
 #from typing import Any
 
 class UData:
@@ -56,6 +57,9 @@ class UData:
         """获取数据"""
         return self.box
     
+class ItemsError(Exception):
+    """项组操作异常。"""
+
 class items:
     """项组类,用于管理一组具有相同结构的项"""
     def __init__(self,key:list[str],tag:str):
@@ -65,20 +69,64 @@ class items:
         :param tag: 项组的标签
         """
         self.tag = tag
-        if len(set(key)) != len(key):
-            raise ValueError(f"[E][{self.tag}]项组有键重复")
+        self.logger = log.logger(f"Items:{tag}")
+        if not isinstance(key, (list, tuple)):
+            self._raise_error(TypeError, "项组键表必须是列表或元组")
+        if not key:
+            self._raise_error(ValueError, "项组至少需要一个键")
         for k in key:
-            if not k:  # 空字符串检查
-                raise ValueError(f"[E][{self.tag}]项组有键为空")
+            if not isinstance(k, str):
+                self._raise_error(TypeError, f"项组键必须是字符串: {k}")
+        if len(set(key)) != len(key):
+            self._raise_error(ValueError, "项组有键重复")
+        for k in key:
+            if not k:
+                self._raise_error(ValueError, "项组有键为空")
             if k[0].isdigit():
-                raise ValueError(f"[E][{self.tag}]项组键不能以数字开头: {k}")
-            # 可选：检查是否包含特殊字符
-            if not k.isidentifier():  # Python内置方法,检查是否为合法标识符
-                raise ValueError(f"[E][{self.tag}]项组键无效: {k}")
-        self.__key = key
+                self._raise_error(ValueError, f"项组键不能以数字开头: {k}")
+            if not k.isidentifier():
+                self._raise_error(ValueError, f"项组键无效: {k}")
+        self.__key = list(key)
         self.__allItem = {}
         self.__chosenItem = []
-        self.__chosingItem = ""
+        self.__chosingItem = None
+    def _raise_error(self, error_type:type[Exception], message:str):
+        """记录错误日志并抛出异常。"""
+        full_message = f"[{self.tag}] {message}"
+        self.logger.error(full_message)
+        raise error_type(full_message)
+    def _resolve_field_key(self, key):
+        if isinstance(key, bool):
+            self._raise_error(TypeError, f"键索引类型无效: {type(key).__name__}")
+        if isinstance(key, int):
+            if key < 0 or key >= len(self.__key):
+                self._raise_error(IndexError, f"键索引超出范围: {key}")
+            return self.__key[key]
+        if isinstance(key, str):
+            if key not in self.__key:
+                self._raise_error(ValueError, f"键无效: {key}")
+            return key
+        self._raise_error(TypeError, f"键类型无效: {type(key).__name__}")
+    def _resolve_item_key(self, item):
+        """整数优先匹配主键；无整数主键时按索引解析。"""
+        if isinstance(item, bool):
+            self._raise_error(TypeError, f"项索引/主键类型无效: {type(item).__name__}")
+        if isinstance(item, int):
+            if item in self.__allItem:
+                return item
+            if item < 0 or item >= len(self.__allItem):
+                self._raise_error(IndexError, f"项索引超出范围: {item}")
+            return list(self.__allItem.keys())[item]
+        if isinstance(item, str):
+            if item not in self.__allItem:
+                self._raise_error(ValueError, f"项不存在: {item}")
+            return item
+        try:
+            if item in self.__allItem:
+                return item
+        except Exception:
+            pass
+        self._raise_error(TypeError, f"项主键/索引类型无效: {type(item).__name__}")
     def __repr__(self):
         return f"<Items tag={self.tag} count={len(self.__allItem)}>"
     def __iter__(self):
@@ -91,13 +139,19 @@ class items:
         :param item: 项,必须是字典,且包含所有键
         """
         if not isinstance(item, dict):
-            raise ValueError(f"[E][{self.tag}]项必须是字典")
+            self._raise_error(TypeError, "项必须是字典")
         for k in self.__key:
             if k not in item:
-                raise ValueError(f"[E][{self.tag}]项缺少键: {k}")
+                self._raise_error(ValueError, f"项缺少键: {k}")
         main_key = item[self.__key[0]]
+        try:
+            hash(main_key)
+        except Exception:
+            self._raise_error(TypeError, f"项主键不可哈希: {main_key}")
+        if main_key is None:
+            self._raise_error(ValueError, "项主键不能为空")
         if main_key in self.__allItem:
-            raise ValueError(f"[E][{self.tag}]项主键重复: {main_key}")
+            self._raise_error(ValueError, f"项主键重复: {main_key}")
         self.__allItem[main_key] = item
     def clear(self):
         """
@@ -105,70 +159,58 @@ class items:
         """
         self.__allItem.clear()
         self.__chosenItem.clear()
-        self.__chosingItem = ""
+        self.__chosingItem = None
     def choose(self, item:int|str|list|None=None, dotype:bool|None=None):
         """
         选择项
         :param item: 项的主键,或项的索引,或项的列表
         :param dotype: True表示选择,False表示取消选择,None表示切换选择状态
         """
+        if dotype is not None and not isinstance(dotype, bool):
+            self._raise_error(TypeError, f"dotype类型无效: {type(dotype).__name__}")
         if item is None:
-            # 如果没有传入item,全选/全不选
-            if len(self.__chosenItem) == len(self.__allItem):
-                # 如果已经全选,则全不选
+            if set(self.__chosenItem) == set(self.__allItem.keys()) and len(self.__allItem) > 0:
                 self.__chosenItem.clear()
             else:
-                # 否则全选
                 self.__chosenItem = list(self.__allItem.keys())
             return
-        if isinstance(item, int):
-            # 如果是索引,获取对应的主键
-            main_key = list(self.__allItem.keys())[item]
-            self.choose(main_key, dotype)
-        elif isinstance(item, list):
+        if isinstance(item, list):
             for i in item:
                 self.choose(i, dotype)
-        elif isinstance(item, str):
-            if dotype is False:
-                # 明确取消选择
-                if item in self.__chosenItem:
-                    self.__chosenItem.remove(item)
-            elif dotype is True:
-                # 明确选择
-                if item not in self.__chosenItem:
-                    self.__chosenItem.append(item)
-            else:
-                # 默认切换选择状态
-                if item in self.__chosenItem:
-                    self.__chosenItem.remove(item)
-                else:
-                    self.__chosenItem.append(item)
+            return
+        main_key = self._resolve_item_key(item)
+        if dotype is False:
+            if main_key in self.__chosenItem:
+                self.__chosenItem.remove(main_key)
+        elif dotype is True:
+            if main_key not in self.__chosenItem:
+                self.__chosenItem.append(main_key)
+        elif main_key in self.__chosenItem:
+            self.__chosenItem.remove(main_key)
+        else:
+            self.__chosenItem.append(main_key)
     def delete(self, item:int|str|list|None=None):
         """
         删除项
         :param item: 项的主键,或项的索引,或项的列表
         """
         if item is None:
-            # 删除全部项中主键在被选项中的所有项
             if self.__chosingItem in self.__chosenItem:
-                self.__chosingItem = ""
-            self.__allItem = {k: v for k, v in self.__allItem.items() if k not in self.__chosenItem}
+                self.__chosingItem = None
+            for main_key in self.__chosenItem:
+                self.__allItem.pop(main_key, None)
             self.__chosenItem.clear()
             return
-        if isinstance(item, int):
-            # 如果是索引,获取对应的主键
-            main_key = list(self.__allItem.keys())[item]
-            self.delete(main_key)
-        elif isinstance(item, list):
-            for i in item:
+        if isinstance(item, list):
+            for i in list(item):
                 self.delete(i)
-        elif isinstance(item, str):
-            if item in self.__allItem:
-                del self.__allItem[item]
-                if item in self.__chosenItem:
-                    self.__chosenItem.remove(item)
-                if item == self.__chosingItem:
-                    self.__chosingItem = ""
+            return
+        main_key = self._resolve_item_key(item)
+        del self.__allItem[main_key]
+        if main_key in self.__chosenItem:
+            self.__chosenItem.remove(main_key)
+        if main_key == self.__chosingItem:
+            self.__chosingItem = None
     def getChosen(self, key=None):
         """
         获取被选项的值
@@ -177,11 +219,8 @@ class items:
         """
         if key is None:
             return [self.__allItem[k] for k in self.__chosenItem]
-        if isinstance(key, int):
-            key = self.__key[key]
-        if key not in self.__key:
-            raise ValueError(f"[E][{self.tag}]键无效: {key}")
-        return [self.__allItem[k][key] for k in self.__chosenItem]
+        resolved_key = self._resolve_field_key(key)
+        return [self.__allItem[k][resolved_key] for k in self.__chosenItem]
     def getAll(self, key=None):
         """
         获取所有项的值
@@ -190,68 +229,40 @@ class items:
         """
         if key is None:
             return list(self.__allItem.values())
-        if isinstance(key, int):
-            key = self.__key[key]
-        if key not in self.__key:
-            raise ValueError(f"[E][{self.tag}]键无效: {key}")
-        return [v[key] for v in self.__allItem.values()]
+        resolved_key = self._resolve_field_key(key)
+        return [v[resolved_key] for v in self.__allItem.values()]
     def getChosing(self):
-        """
-        获取当前正在选择的项的主键
-        :return: 当前正在选择的项的主键
-        """
+        """获取当前正在选择的项的主键。"""
         return self.__chosingItem
     def setChosing(self, item):
-        """
-        设置当前正在选择的项的主键
-        :param item: 项的主键
-        """
-        if item not in self.__allItem:
-            raise ValueError(f"[E][{self.tag}]项不存在: {item}")
-        self.__chosingItem = item
+        """设置当前正在选择的项的主键。"""
+        main_key = self._resolve_item_key(item)
+        self.__chosingItem = main_key
     def update(self, main_key, key, value):
-        """更新指定项的字段"""
+        """更新指定项的字段；禁止修改主键字段。"""
         if main_key not in self.__allItem:
-            raise ValueError(f"[E][{self.tag}]项不存在: {main_key}")
-        if key not in self.__key:
-            raise ValueError(f"[E][{self.tag}]键无效: {key}")
-        self.__allItem[main_key][key] = value
+            self._raise_error(ValueError, f"项不存在: {main_key}")
+        resolved_key = self._resolve_field_key(key)
+        if resolved_key == self.__key[0]:
+            self._raise_error(ValueError, "禁止通过 update 修改主键字段，请先删除并重新添加项")
+        self.__allItem[main_key][resolved_key] = value
     def addItems(self,items:list[dict]):
+        if not isinstance(items, (list, tuple)):
+            self._raise_error(TypeError, "批量添加的数据必须是列表或元组")
         for i in items:
             self.addItem(i)
     def indexItem(self, index, key=None):
         """
-        获取指定索引的项的指定键的值
-        :param index: 项的索引
-        :param key: 键,或键的索引
-        :return: 指定项的指定键的值
+        获取指定索引或主键的项的指定字段
+        :param index: 项的索引或主键
+        :param key: 字段名或字段索引
+        :return: 指定项或字段值
         """
-        if isinstance(index, int):
-            if index < 0 or index >= len(self.__allItem):
-                raise IndexError(f"[E][{self.tag}]索引超出范围: {index}")
-            if key is None:
-                return list(self.__allItem.values())[index]
-            elif isinstance(key, int):
-                key = self.__key[key]
-                return list(self.__allItem.values())[index][key]
-            elif isinstance(key, str):
-                if key not in self.__key:
-                    raise ValueError(f"[E][{self.tag}]键无效: {key}")
-                return list(self.__allItem.values())[index][key]
-        elif isinstance(index, str):
-            if index not in self.__allItem:
-                raise ValueError(f"[E][{self.tag}]项不存在: {index}")
-            if key is None:
-                return self.__allItem[index]
-            elif isinstance(key, int):
-                key = self.__key[key]
-                return self.__allItem[index][key]
-            elif isinstance(key, str):
-                if key not in self.__key:
-                    raise ValueError(f"[E][{self.tag}]键无效: {key}")
-                return self.__allItem[index][key]
-        else:
-            raise TypeError(f"[E][{self.tag}]索引类型无效: {type(index)}")
+        main_key = self._resolve_item_key(index)
+        if key is None:
+            return self.__allItem[main_key]
+        resolved_key = self._resolve_field_key(key)
+        return self.__allItem[main_key][resolved_key]
 
 class groups:
     """组类,用于管理一组项组"""
@@ -290,10 +301,3 @@ class groups:
     def changeNow(self,tag):
         if tag in self.__all:
             self.__now = tag
-
-
-if __name__ == "__main__":
-    u =UData("D:/y/pj/p/ygbp/data")
-    u.saveConfig()
-    i = items([''],'')
-    
